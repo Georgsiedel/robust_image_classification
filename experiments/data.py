@@ -5,6 +5,7 @@ import json
 import gc
 from pathlib import Path
 
+import cv2
 import torch
 import torchvision.transforms.v2 as transforms
 import kornia
@@ -127,6 +128,72 @@ def extract_num_classes(dataset, labels=None):
         else:
             unique_labels.add(lbl)
     return len(unique_labels)
+
+def load_radar_tracks(path):
+    """
+    Loads the raw RadarMicroDoppler data ("Outdoor Moving Object Dataset", Open Radar Initiative): 350 tracks of one object each,
+    a track is a sequence of Doppler spectra with 1008 bins. Returns the tracks and one label per track.
+    """
+    tracks = np.load(path, allow_pickle=True)
+    classes = ['bicycle', 'person', 'uav', 'vehicle']
+    return tracks, np.array([classes.index(track['class_name']) for track in tracks])
+
+def split_radar_tracks(tracks, labels, track_indices, random_state=0):
+    """
+    Splits whole tracks 80/20, stratified by class and track length: the tracks of a class are sorted by length and one track is
+    drawn out of every 5 consecutive ones. No track contributes to both sets.
+    """
+    rng = np.random.default_rng(random_state)
+    test_tracks = []
+    for label in np.unique(labels):
+        # 1) Sort the tracks of this class by length
+        class_tracks = sorted([i for i in track_indices if labels[i] == label], key=lambda i: (len(tracks[i]['ts']), i))
+        # 2) Draw one track per group of 5 neighbours (an incomplete last group is drawn from with proportional probability)
+        for start in range(0, len(class_tracks), 5):
+            group = class_tracks[start:start + 5]
+            if len(group) == 5 or rng.random() < len(group) / 5:
+                test_tracks.append(group[rng.integers(len(group))])
+
+    train_tracks = [i for i in track_indices if i not in test_tracks]
+    return train_tracks, sorted(test_tracks)
+
+def extract_radar_samples(tracks, labels, track_indices, window, stride, held_out_tracks=(), size=224, dyn_range=30.0):
+    """
+    Cuts tracks into samples of `window` consecutive spectra, a new sample starts every `stride` spectra. Samples are uint8 grayscale
+    images of size x size with y axis = Doppler and x axis = time. Returns images, labels and the track index of every sample.
+    """
+    # The tracker sometimes assigns the same detection to two tracks. Samples that share a spectrum with a held-out track, or contain
+    # one with the same time stamp, class and range (< 0.5 m), are dropped
+    held_out_spectra = {hash(spectrum.tobytes()) for i in held_out_tracks for spectrum in tracks[i]['signature']}
+    held_out_ranges = {}
+    for i in held_out_tracks:
+        for ts, distance in zip(tracks[i]['ts'], tracks[i]['range']):
+            held_out_ranges.setdefault((float(ts), labels[i]), []).append(float(distance))
+
+    images, sample_labels, sample_tracks = [], [], []
+    for i in track_indices:
+        track = tracks[i]
+        leaks = np.array([hash(spectrum.tobytes()) in held_out_spectra or
+                          any(abs(d - float(distance)) < 0.5 for d in held_out_ranges.get((float(ts), labels[i]), []))
+                          for spectrum, ts, distance in zip(track['signature'], track['ts'], track['range'])])
+
+        for start in range(0, len(track['ts']) - window + 1, stride):
+            if leaks[start:start + window].any():
+                continue
+            # 1) Reduce the Doppler axis by averaging the power per group of bins
+            power = np.abs(track['signature'][start:start + window].astype(np.complex64)) ** 2
+            edges = np.linspace(0, power.shape[1], size + 1).round().astype(int)
+            power = np.add.reduceat(power, edges[:-1], axis=1) / np.diff(edges)
+            # 2) Convert to dB relative to the noise floor (median) of this sample, clipped to [0, dyn_range]
+            image = 10 * np.log10(power + 1e-12).T[::-1]
+            image = np.clip(image - np.median(image), 0, dyn_range) / dyn_range
+            # 3) Interpolate the time axis
+            image = cv2.resize(image.astype(np.float32), (size, size), interpolation=cv2.INTER_LINEAR)
+            images.append((np.clip(image, 0, 1) * 255).round().astype(np.uint8))
+            sample_labels.append(labels[i])
+            sample_tracks.append(i)
+
+    return np.array(images), np.array(sample_labels), np.array(sample_tracks)
 
 class DataLoading():
     def __init__(self, dataset, validontest=True, epochs=200, 
@@ -268,6 +335,10 @@ class DataLoading():
                 custom_transforms.ExpandGrayscaleTensorTo3Channels(), #directly converts to 3 channels
                 p64
             ])
+        elif self.dataset == 'RadarMicroDoppler':
+            # square uint8 spectrograms from extract_radar_samples, y axis = Doppler, x axis = time
+            self.transforms_preprocess_train = transforms.Compose([t, custom_transforms.ExpandGrayscaleTensorTo3Channels()])
+            self.transforms_preprocess_test = transforms.Compose([t, custom_transforms.ExpandGrayscaleTensorTo3Channels()])
         elif self.dataset == 'PCAM':
             self.transforms_preprocess_train =  transforms.RandomCrop(64)
             self.transforms_preprocess_test = transforms.CenterCrop(64)
@@ -289,9 +360,10 @@ class DataLoading():
 
         # basic crop and flip augmentations used for training only
         basic_list = []
-        if self.dataset not in ['GTSRB']:
+        if self.dataset not in ['GTSRB', 'RadarMicroDoppler']: #a horizontal flip would reverse the time axis of a spectrogram
             basic_list.append(flip)
-        if self.dataset in ['TreeSAT', 'Casting-Product-Quality', 'SynthiCAD','EuroSAT','PCAM','WaferMap','Describable-Textures','NEU-surface-defect', 'DermaMNIST']:
+        if self.dataset in ['TreeSAT', 'Casting-Product-Quality', 'SynthiCAD','EuroSAT','PCAM','WaferMap','Describable-Textures','NEU-surface-defect', 'DermaMNIST',
+                            'RadarMicroDoppler']: #vertical flip = Doppler sign change (approaching <-> receding), label-preserving
             basic_list.append(flip_v)
         if self.dataset in ['CIFAR10', 'CIFAR100', 'GTSRB']:
             basic_list.append(c32)
@@ -301,6 +373,8 @@ class DataLoading():
             basic_list.append(c64_WM)
         elif self.dataset in ['DermaMNIST']:
             basic_list.append(c32_mnist)
+        elif self.dataset == 'RadarMicroDoppler':
+            basic_list.append(custom_transforms.RandomTimeShift(1 / 8)) #no shift or scaling along the Doppler axis = velocity
 
         if (self.resize or aggressive_soft_crop):
             # remove crop/resize logic if resizing or soft crop are applied
@@ -481,6 +555,25 @@ class DataLoading():
                     self.base_trainset = NumpyDataset(x_train, y_train)
                 self.testset = NumpyDataset(x_test, y_test, self.transforms_preprocess_test) #transforms already done
             
+            elif self.dataset == 'RadarMicroDoppler':
+                print('RadarMicroDoppler has no predefined test split. Using a custom seeded split according to tracks.')
+                tracks, labels = load_radar_tracks(os.path.join(f'{self.data_path}/moving_target_dataset.npy'))
+                usable_tracks = [i for i in range(len(tracks)) if len(tracks[i]['ts']) >= 32] #at least one sample of 32 spectra
+
+                train_tracks, test_tracks = split_radar_tracks(tracks, labels, usable_tracks,
+                                                               random_state=0) #always with 0 seed - testset split should always be the same
+
+                if test_only:
+                    self.base_trainset = None
+                else:
+                    #training samples overlap by half
+                    x_train, y_train, _ = extract_radar_samples(tracks, labels, train_tracks, window=32, stride=16, held_out_tracks=test_tracks)
+                    self.base_trainset = NumpyDataset(x_train, y_train)
+
+                #test samples do not overlap
+                x_test, y_test, self.test_tracks = extract_radar_samples(tracks, labels, test_tracks, window=32, stride=32)
+                self.testset = NumpyDataset(x_test, y_test, self.transforms_preprocess_test)
+
             elif self.dataset in ['TreeSAT', 'Casting-Product-Quality', 'KITTI_RoadLane']:
                 self.testset = HDF5ImageDataset(f'{self.data_path}/{self.dataset}/{self.dataset}_test.h5',
                                                 transform=self.transforms_preprocess_test)
@@ -580,6 +673,29 @@ class DataLoading():
                 self.testset = NumpyDataset(x_val, y_val, self.transforms_preprocess_test) #transforms already done
                 self.num_classes = 7
                 return #already features train/val split, so we can return
+
+            elif self.dataset == 'RadarMicroDoppler':
+                print('RadarMicroDoppler has no predefined test split. Using a custom seeded split according to tracks.')
+                tracks, labels = load_radar_tracks(os.path.join(f'{self.data_path}/moving_target_dataset.npy'))
+                usable_tracks = [i for i in range(len(tracks)) if len(tracks[i]['ts']) >= 32] #at least one sample of 32 spectra
+
+                train_tracks, test_tracks = split_radar_tracks(tracks, labels, usable_tracks,
+                                                               random_state=0) #always with 0 seed - testset split should always be the same
+                #extract custom validation split according to tracks
+                train_tracks, val_tracks = split_radar_tracks(tracks, labels, train_tracks, random_state=self.run)
+
+                if test_only:
+                    self.base_trainset = None
+                else:
+                    x_train, y_train, _ = extract_radar_samples(tracks, labels, train_tracks, window=32, stride=16,
+                                                                held_out_tracks=test_tracks + val_tracks)
+                    self.base_trainset = NumpyDataset(x_train, y_train)
+
+                x_val, y_val, self.test_tracks = extract_radar_samples(tracks, labels, val_tracks, window=32, stride=32, held_out_tracks=test_tracks)
+                self.testset = NumpyDataset(x_val, y_val, self.transforms_preprocess_test)
+
+                self.num_classes = extract_num_classes(self.testset)
+                return
 
             elif self.dataset in ['SynthiCAD']:
                 self.testset = HDF5ImageDataset(f'{self.data_path}/{self.dataset}/{self.dataset}_valid.h5',

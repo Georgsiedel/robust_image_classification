@@ -201,6 +201,16 @@ class ExpandGrayscaleTensorTo3Channels:
         # If input is PIL Image or others, just return as is (or convert if you want)
         return x
 
+class RandomTimeShift:
+    """Random shift along the last (time) axis with zero padding, i.e. a random crop with padding in one dimension only"""
+    def __init__(self, max_fraction):
+        self.max_fraction = max_fraction
+
+    def __call__(self, x):
+        pad = int(round(x.shape[-1] * self.max_fraction))
+        start = int(torch.randint(0, 2 * pad + 1, (1,)))
+        return torch.nn.functional.pad(x, (pad, pad))[..., start:start + x.shape[-1]]
+
 class ToFloat32:
     def __call__(self, x):
         return x.to(torch.float32)
@@ -212,7 +222,8 @@ class DivideBy3:
 def build_transform_c_bar(name, severity, dataset, resize):
     assert dataset in ['CIFAR10', 'CIFAR100', 'ImageNet', 'ImageNet-100', 'TinyImageNet', 'GTSRB', 'PCAM', 
                        'EuroSAT', 'WaferMap', 'Casting-Product-Quality', 'Describable-Textures', 'Flickr-Material', 
-                       'TreeSAT', 'KITTI_Distance_Multiclass', 'KITTI_RoadLane', 'SynthiCAD', 'NEU-surface-defect', 'DermaMNIST'],\
+                       'TreeSAT', 'KITTI_Distance_Multiclass', 'KITTI_RoadLane', 'SynthiCAD', 'NEU-surface-defect', 'DermaMNIST',
+                       'RadarMicroDoppler'],\
             "Dataset not defined and functionality not explored for c-bar benchmark."
     
     if dataset in ['CIFAR10', 'CIFAR100', 'GTSRB', 'DermaMNIST']: 
